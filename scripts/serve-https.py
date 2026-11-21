@@ -7,9 +7,14 @@
 标准库实现，零安装。iPhone/Android 浏览器访问 https://<电脑IP>:8443。
 """
 import http.server
+import os
 import ssl
 import sys
 from pathlib import Path
+
+# 设 T9_UA_FILE 才记 UA（默认关，行为不变）：真机验收时用它拿下设备型号与系统版本，
+# 让「设备」这条证据也带 session，由服务端自己抓，不靠人抄。
+UA_FILE = os.environ.get("T9_UA_FILE")
 
 def main():
     if len(sys.argv) < 4:
@@ -23,6 +28,17 @@ def main():
     class H(handler):
         def __init__(self, *a, **kw):
             super().__init__(*a, directory=str(root), **kw)
+
+        def log_message(self, format, *args):  # noqa: A002 - 与基类签名一致
+            super().log_message(format, *args)
+            if not UA_FILE:
+                return
+            try:
+                ua = (self.headers.get("User-Agent") or "-").replace("\n", " ")
+                with open(UA_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"{ua}\t{self.path}\n")
+            except OSError:
+                pass
 
     class TLS(http.server.ThreadingHTTPServer):
         def __init__(self):
