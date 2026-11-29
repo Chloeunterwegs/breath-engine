@@ -44,6 +44,11 @@ class App {
     this._loop = this._loop.bind(this);
     requestAnimationFrame(this._loop);
 
+    // URL 参数 ?demo=1：自动进入演示模式（合成包络直接驱动光斑亮起，免手动点按钮）
+    if (new URLSearchParams(location.search).has('demo')) {
+      setTimeout(() => this._toggleDemo(), 300);
+    }
+
     // 只读诊断句柄：透视开关的数字面，验收脚本与真机走查都读它
     window.__breathCatcher = {
       state: () => this._uiState,

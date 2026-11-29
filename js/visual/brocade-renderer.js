@@ -25,6 +25,10 @@ function hexToRgb(hex) {
 
 const TAU = Math.PI * 2;
 
+// Bayer 4×4 有序抖动矩阵（ink-studio material-pixel-style.js 同款）：
+// 色深量化边界用它决定进不进下一档，把硬 banding 抖成复古像素颗粒纹理
+const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
 export class BrocadeRenderer {
   constructor(canvas) {
     this._canvas = canvas;
@@ -32,6 +36,7 @@ export class BrocadeRenderer {
     this._palette = CONFIG.visual.palette;
     this._pattern = CONFIG.visual.pattern;
     this._spotsCfg = CONFIG.visual.spots;
+    this._splat = CONFIG.visual.splat;
     this._gap = CONFIG.visual.breathWindow;
     this._ambient = CONFIG.visual.ambientLight;
     this._perspectiveCfg = CONFIG.visual.perspective;
@@ -63,6 +68,18 @@ export class BrocadeRenderer {
     this._canvas.width = Math.round(this._w * dpr);
     this._canvas.height = Math.round(this._h * dpr);
     this._ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // 像素颗粒离屏 buffer：光斑渲染到 1/pixelSize 分辨率，逐像素量化+抖动后 nearest 放大
+    const ps = Math.max(1, this._splat.pixelSize);
+    this._pxW = Math.max(1, Math.ceil(this._w / ps));
+    this._pxH = Math.max(1, Math.ceil(this._h / ps));
+    if (!this._pxBuf) {
+      this._pxBuf = document.createElement('canvas');
+      this._pxCtx = this._pxBuf.getContext('2d');
+    }
+    this._pxBuf.width = this._pxW;
+    this._pxBuf.height = this._pxH;
+
     this._buildPattern();
     this._buildSpots();
   }
@@ -182,7 +199,9 @@ export class BrocadeRenderer {
     if (!this._perspective) {
       this._drawPattern(now, env);
       this._drawAccent(now);
-      this._drawSpots(now, env, voiceStates, dtMs);
+      this._pxCtx.clearRect(0, 0, this._pxW, this._pxH);   // 清空像素 buffer，本帧重画光斑
+      this._drawSpots(now, env, voiceStates, dtMs);        // 光斑逐像素画进 pxBuf
+      this._compositeSplats();                              // nearest 放大叠回主画布
     } else {
       this._drawSkeleton(now, voiceStates, dtMs);   // 透视：只看声部状态机骨架（T8 加分项）
     }
@@ -324,7 +343,7 @@ export class BrocadeRenderer {
     }
   }
 
-  // 烛火形态光斑：芯 + 光晕两层径向渐变，additive 叠加成织体
+  // 烛火形态光斑：splat.enabled 时画一簇像素量化高斯颗粒（泼溅）；否则回退单点矢量圆
   _drawGlow(x, y, radius, bright, isMain, voiceIndex = -1) {
     if (bright <= 0.004) return;
     const ctx = this._ctx;
@@ -333,6 +352,11 @@ export class BrocadeRenderer {
     const haloScale = this._spotsCfg.haloScale;
     const flick = 0.94 + 0.06 * Math.sin(TAU * 1.7 * ((this._lastFrameAt || 0) / 1000) + voiceIndex * 1.3);
     const r = radius * (0.75 + 0.35 * bright) * flick;
+
+    if (this._splat.enabled) {
+      this._drawSplat(x, y, r, bright, flick, isMain, voiceIndex);
+      return;
+    }
 
     ctx.globalCompositeOperation = 'lighter';
     const halo = ctx.createRadialGradient(x, y, 0, x, y, r * haloScale);
@@ -347,6 +371,63 @@ export class BrocadeRenderer {
     body.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = body;
     ctx.fillRect(x - r, y - r, r * 2, r * 2);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  // 色深量化 + Bayer 有序抖动（ink-studio pixelShade 同款算法）：
+  // 把颗粒亮度 t∈[0,1] 砍成 shadeSteps 档，量化边界用 4×4 Bayer 矩阵抖动成颗粒纹理
+  _shade(t, x, y) {
+    const s = this._splat;
+    const steps = s.shadeSteps;
+    if (!steps || steps < 2) return t;
+    const bands = steps - 1;
+    const v = Math.max(0, Math.min(1, t));
+    if (s.dither) {
+      const shade = v * bands;
+      const low = Math.floor(shade);
+      const frac = shade - low;
+      const thr = (BAYER4[(x & 3) + ((y & 3) << 2)] + 0.5) / 16;
+      return (low + (frac > thr ? 1 : 0)) / bands;
+    }
+    return Math.round(v * bands) / bands;
+  }
+
+  // 高斯泼溅（逐像素）：光斑高斯采样到低分辨率 pxBuf，逐像素量化+Bayer 抖动，
+  // 每 buffer 像素 = 一个硬边像素块（ink-studio art-pixel 管线）
+  _drawSplat(x, y, r, bright, flick, isMain, voiceIndex) {
+    const pctx = this._pxCtx;
+    const s = this._splat;
+    const ps = s.pixelSize;
+    const bx = x / ps, by = y / ps;
+    const br = r / ps;
+    const sigma = br * s.sigma;
+    if (sigma <= 0.3) return;
+    const [wr, wg, wb] = hexToRgb(this._palette.spotCore);
+    const ext = Math.ceil(sigma * 3);
+    const x0 = Math.floor(bx - ext), x1 = Math.ceil(bx + ext);
+    const y0 = Math.floor(by - ext), y1 = Math.ceil(by + ext);
+    const twoSig2 = 2 * sigma * sigma;
+    pctx.globalCompositeOperation = 'lighter';
+    for (let py = y0; py <= y1; py++) {
+      for (let px = x0; px <= x1; px++) {
+        const dx = px - bx, dy = py - by;
+        const g = Math.exp(-(dx * dx + dy * dy) / twoSig2);   // 高斯软光（sigma）
+        if (g < 0.02) continue;
+        const a = this._shade(bright * g * flick, px, py);    // 色深量化 + Bayer 抖动
+        if (a <= 0.004) continue;
+        pctx.fillStyle = `rgba(${wr},${wg},${wb},${a.toFixed(3)})`;
+        pctx.fillRect(px, py, 1, 1);                          // 一个 buffer 像素 = 一个颗粒块
+      }
+    }
+  }
+
+  // pxBuf nearest 放大到主画布：低分辨率像素 → 硬边大块，additive 叠到背景
+  _compositeSplats() {
+    const ctx = this._ctx;
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.imageSmoothingEnabled = false;      // nearest：像素块硬边，不糊
+    ctx.drawImage(this._pxBuf, 0, 0, this._pxW, this._pxH, 0, 0, this._w, this._h);
+    ctx.imageSmoothingEnabled = true;
     ctx.globalCompositeOperation = 'source-over';
   }
 

@@ -103,6 +103,18 @@ export const CONFIG = {
       driftSeconds: 9,          // 光斑缓慢漂移周期（烛火悬浮感）
     },
 
+    // 高斯泼溅质感（ink-studio art-pixel 管线复刻）：
+    // 光斑渲染到 1/pixelSize 分辨率的离屏 buffer，逐像素做色深量化 + Bayer 有序抖动，
+    // 再 nearest 放大成硬边像素块 —— 像素颗粒感（阶调+抖动）+ 高斯软光（sigma）的合体
+    splat: {
+      enabled: true,            // 开关：false 回退旧版单点矢量圆（保留旧效果可对比）
+      pixelSize: 5,             // 像素块大小（px）：光斑渲染分辨率 = 屏幕 / 此值，值越大块越粗
+      sigma: 0.62,              // 高斯软度（相对光斑半径）：越大晕得越开、越糊
+      shadeSteps: 6,            // 色深量化档位（ink-studio shadeSteps 同款）：亮度砍成 N 档
+      dither: true,             // Bayer 4×4 有序抖动：量化边界抖成颗粒纹理（关=硬 banding）
+      seed: 0xbeef,             // 保留（未来噪声/细节用）
+    },
+
     breathWindow: {
       gapBreakSeconds: 0.4,     // 断气窗口秒数：包络低于断线阈值持续此时长 → 触发「托住」（D1 视觉侧）
       lowThreshold: 0.05,       // 「断开」判定的包络线
